@@ -211,6 +211,31 @@ const buildPastComboSets = (cache, maxRound = Infinity) => {
   return { pastComboSet, pastFiveSet };
 };
 
+// [신규] 같은 조합이 두 번 나오지 않게 서로 다른 게임만 모으기
+//        blockedKeys: 이미 보관함에 같은 회차용으로 저장된 조합 (중복 구매 방지)
+const makeUniqueGames = (count, generateOne, blockedKeys = new Set()) => {
+  const result = [];
+  const seen = new Set(blockedKeys);
+  for (let attempt = 0; attempt < count * 300 && result.length < count; attempt++) {
+    const game = generateOne();
+    if (!Array.isArray(game) || game.length !== 6) continue;
+    const key = [...game].sort((a, b) => a - b).join('-');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push([...game].sort((a, b) => a - b));
+  }
+  return result;
+};
+
+// [신규] 지금 사면 몇 회차 복권이 되는지 계산
+//        로또 판매는 매주 토요일 저녁 8시에 마감 → 마감이 지났으면 다음 회차
+const SALES_CUTOFF_BASE = new Date('2002-12-07T20:00:00+09:00');
+const calculateOnSaleRound = () => {
+  const diffMs = Date.now() - SALES_CUTOFF_BASE.getTime();
+  if (diffMs < 0) return 1;
+  return Math.floor(diffMs / (7 * 24 * 60 * 60 * 1000)) + 2;
+};
+
 // [신규] 추천 필터: 인기 패턴만 피하고 나머지는 완전 무작위
 const generateRecommendedSet = (excluded, fixed, pastSets) => {
   for (let attempt = 0; attempt < 5000; attempt++) {
@@ -485,6 +510,40 @@ const computeExclusionAnalytics = (cache, baseRound) => {
   };
 };
 
+// [수정] 2수 궁합 랭킹을 '어느 회차까지의 기록으로' 계산할지 정할 수 있게 분리
+//        (당첨번호 분석은 그 회차 직전까지만, 저장번호 분석은 최신 회차까지)
+const buildPairsRankingMap = (cache, maxRound) => {
+  const pairCounts = {};
+  for (let i = 1; i <= 45; i++) {
+    for (let j = i + 1; j <= 45; j++) {
+      pairCounts[`${i}-${j}`] = { n1: i, n2: j, count: 0 };
+    }
+  }
+
+  for (let r = 1; r <= maxRound; r++) {
+    const rData = getRoundFromCache(cache || {}, r);
+    if (!rData) continue;
+    const nums = rData.numbers;
+    for (let i = 0; i < nums.length; i++) {
+      for (let j = i + 1; j < nums.length; j++) {
+        const key = `${Math.min(nums[i], nums[j])}-${Math.max(nums[i], nums[j])}`;
+        if (pairCounts[key]) pairCounts[key].count++;
+      }
+    }
+  }
+
+  const sortedAll = Object.values(pairCounts).sort((a, b) => b.count - a.count);
+  const rankMap = {};
+  sortedAll.forEach((item, idx) => {
+    rankMap[`${item.n1}-${item.n2}`] = {
+      rank: idx + 1,
+      count: item.count,
+      percentile: (((idx + 1) / 990) * 100).toFixed(1),
+    };
+  });
+  return rankMap;
+};
+
 const combination = (n, k) => {
   if (k < 0 || k > n) return 0;
   let result = 1;
@@ -748,6 +807,10 @@ export default function App() {
 
   const totalSavedGamesCount = savedSets.reduce((sum, item) => sum + (item.games?.length || 0), 0);
 
+  // [신규] 지금 저장하는 번호가 대조될 구매 회차
+  //        (앱이 새 당첨번호를 아직 못 받았어도, 토요일 저녁 8시 판매 마감이 지났으면 다음 회차)
+  const getPurchaseRound = () => Math.max(latestRound + 1, calculateOnSaleRound());
+
   const displayed15Rounds = Array.from({ length: 15 }, (_, i) => winningTopRound - i).filter((r) => r >= 1);
   const bottomRound = displayed15Rounds.length > 0 ? displayed15Rounds[displayed15Rounds.length - 1] : winningTopRound;
 
@@ -941,49 +1004,24 @@ export default function App() {
 
       // 고정수가 있으면 모든 게임에 고정수를 넣고, 남은 자리만 휠링 조합으로 채움
       const freeSlots = 6 - fixedValid.length;
-      return wheelMasks.map((mask) =>
+      const wheelGames = wheelMasks.map((mask) =>
         [...fixedValid, ...mask.slice(0, freeSlots).map((idx) => wheelPool[idx])].sort((a, b) => a - b)
+      );
+
+      // [수정] 고정수가 많아 같은 조합이 겹치면, 겹친 줄은 다른 조합으로 다시 채움
+      let queue = [...wheelGames];
+      return makeUniqueGames(5, () =>
+        queue.length > 0 ? queue.shift() : generateBasicLottoSet(excluded, fixedValid)
       );
     },
     [allNumbers]
   );
 
   // 역대 990개 2수 궁합 랭킹 맵
-  const globalPairsRankingMap = useMemo(() => {
-    const pairCounts = {};
-    for (let i = 1; i <= 45; i++) {
-      for (let j = i + 1; j <= 45; j++) {
-        pairCounts[`${i}-${j}`] = { n1: i, n2: j, count: 0 };
-      }
-    }
-
-    for (let r = 1; r <= latestRound; r++) {
-      const rData = lottoCache[r];
-      if (rData && rData.numbers && !rData.isPending) {
-        const nums = rData.numbers;
-        for (let i = 0; i < nums.length; i++) {
-          for (let j = i + 1; j < nums.length; j++) {
-            const key = `${Math.min(nums[i], nums[j])}-${Math.max(nums[i], nums[j])}`;
-            if (pairCounts[key]) {
-              pairCounts[key].count++;
-            }
-          }
-        }
-      }
-    }
-
-    const sortedAll = Object.values(pairCounts).sort((a, b) => b.count - a.count);
-    const rankMap = {};
-    sortedAll.forEach((item, idx) => {
-      rankMap[`${item.n1}-${item.n2}`] = {
-        rank: idx + 1,
-        count: item.count,
-        percentile: (((idx + 1) / 990) * 100).toFixed(1),
-      };
-    });
-
-    return rankMap;
-  }, [latestRound, lottoCache]);
+  const globalPairsRankingMap = useMemo(
+    () => buildPairsRankingMap(lottoCache, latestRound),
+    [latestRound, lottoCache]
+  );
 
   const getPairAffinityCount = useCallback(
     (numA, numB) => {
@@ -1005,6 +1043,8 @@ export default function App() {
           for (let j = i + 1; j < currentNums.length; j++) {
             const n1 = currentNums[i];
             const n2 = currentNums[j];
+            // [수정] 두 번호가 모두 고정수면 바꿀 수 없으므로 건너뜀
+            if (fixedNumbers.includes(n1) && fixedNumbers.includes(n2)) continue;
             const count = getPairAffinityCount(n1, n2);
             if (count < 10) {
               badPairs.push({ n1, n2, count });
@@ -1023,10 +1063,18 @@ export default function App() {
             .reduce((sum, other) => sum + getPairAffinityCount(target, other), 0);
         };
 
-        const dropTarget =
-          getScoreInSet(worstPair.n1) <= getScoreInSet(worstPair.n2)
-            ? worstPair.n1
-            : worstPair.n2;
+        // [수정] 고정수는 절대 빼지 않음
+        const dropTarget = fixedNumbers.includes(worstPair.n1)
+          ? worstPair.n2
+          : fixedNumbers.includes(worstPair.n2)
+          ? worstPair.n1
+          : getScoreInSet(worstPair.n1) <= getScoreInSet(worstPair.n2)
+          ? worstPair.n1
+          : worstPair.n2;
+
+        // [수정] 바꾼 결과가 인기 패턴(당첨금 나눠 가질 위험이 큰 조합)이면 후보에서 제외
+        const isPopularAfter = (testSet) =>
+          !!getPopularPatternReason(testSet, pastSets.pastComboSet, pastSets.pastFiveSet);
 
         const baseGroup = currentNums.filter((n) => n !== dropTarget);
 
@@ -1048,7 +1096,7 @@ export default function App() {
           if (allOver10) {
             const testSet = [...baseGroup, cand].sort((a, b) => a - b);
             const sumVal = testSet.reduce((acc, cur) => acc + cur, 0);
-            if (sumVal >= 100 && sumVal <= 180) {
+            if (sumVal >= 100 && sumVal <= 180 && !isPopularAfter(testSet)) {
               candidates.push({ cand, sumAffinity });
             }
           }
@@ -1068,6 +1116,7 @@ export default function App() {
           let maxAff = -1;
           for (let cand = 1; cand <= 45; cand++) {
             if (currentNums.includes(cand) || excludedNumbers.includes(cand)) continue;
+            if (isPopularAfter([...baseGroup, cand].sort((a, b) => a - b))) continue;
             const affSum = baseGroup.reduce((s, b) => s + getPairAffinityCount(cand, b), 0);
             if (affSum > maxAff) {
               maxAff = affSum;
@@ -1081,13 +1130,15 @@ export default function App() {
               reason: `최고 누적 케미 점수 대체`,
             });
             currentNums = [...baseGroup, fallbackCand].sort((a, b) => a - b);
+          } else {
+            break; // 바꿀 수 있는 번호가 없으면 멈춤
           }
         }
       }
 
       return { repairedNumbers: currentNums, replacedLog };
     },
-    [getPairAffinityCount, excludedNumbers]
+    [getPairAffinityCount, excludedNumbers, fixedNumbers, pastSets]
   );
 
   const handleOptimizeSavedGameCompatibility = async (itemId, gameIdx) => {
@@ -1144,7 +1195,8 @@ export default function App() {
                   `저장일시: ${targetSet.date} | 2수 궁합 최적화 완료`,
                   null,
                   'SAVED',
-                  foundIdx !== -1 ? foundIdx : 0
+                  foundIdx !== -1 ? foundIdx : 0,
+                  targetSet.targetRound
                 );
                 setAnalysisTargetData(result);
               }
@@ -1294,10 +1346,10 @@ export default function App() {
           };
         } else {
           zScores[num] = {
-            mean: '7.5',
-            stdDev: '3.0',
+            mean: '-',
+            stdDev: '-',
             zVal: '0.00',
-            status: '데이터 축적 중',
+            status: '기록 부족',
             color: '#64748b',
           };
         }
@@ -1310,7 +1362,16 @@ export default function App() {
 
   // 공용 정밀 분석 데이터 생성기 (당첨번호 분석: 현재 회차 제외 이전 회차까지 기준 / 저장번호 분석: 최신 회차 포함 기준)
   const calculateNumbersAnalysis = useCallback(
-    (targetNumbers, baseRound, titleText, subText, bonusNum = null, sourceType = null, sourceIndex = null) => {
+    (
+      targetNumbers,
+      baseRound,
+      titleText,
+      subText,
+      bonusNum = null,
+      sourceType = null,
+      sourceIndex = null,
+      savedTargetRound = null
+    ) => {
       if (!targetNumbers || targetNumbers.length < 6) return null;
 
       const nums = [...targetNumbers].sort((a, b) => a - b);
@@ -1390,6 +1451,64 @@ export default function App() {
         }
       }
 
+      // [신규] 저장번호 전용: 구매 회차(선택된 회차) 당첨번호와 흐름 비교
+      //        구매 회차가 없거나 아직 추첨 전이면 최신 회차와 비교
+      let savedComparison = null;
+      if (sourceType === 'SAVED') {
+        const wantedRound = Number(savedTargetRound) || null;
+        let compareRound = latestRound;
+        let fallbackNote = null;
+
+        if (!wantedRound) {
+          fallbackNote = `구매 회차 미지정 · 최신 제${latestRound}회와 비교`;
+        } else {
+          const wantedData = getLottoNumbersByRound(wantedRound);
+          if (wantedRound > latestRound || wantedData.isPending) {
+            fallbackNote = `제${wantedRound}회 추첨 전 · 최신 제${latestRound}회와 비교`;
+          } else {
+            compareRound = wantedRound;
+          }
+        }
+
+        const winData = getLottoNumbersByRound(compareRound);
+        if (winData && !winData.isPending && winData.numbers && winData.numbers.length === 6) {
+          const winNums = [...winData.numbers].sort((a, b) => a - b);
+          const matchedNumbers = nums.filter((n) => winNums.includes(n));
+          const neighborPool = new Set();
+          winNums.forEach((wn) => {
+            if (wn > 1) neighborPool.add(wn - 1);
+            if (wn < 45) neighborPool.add(wn + 1);
+          });
+          const neighborHits = nums.filter((n) => !winNums.includes(n) && neighborPool.has(n));
+          const bonusMatched = winData.bnusNo ? nums.includes(winData.bnusNo) : false;
+          const winSum = winNums.reduce((acc, cur) => acc + cur, 0);
+          const winOdd = winNums.filter((n) => n % 2 !== 0).length;
+          const winLow = winNums.filter((n) => n <= 22).length;
+          const result = checkSingleRoundResult(nums, winNums, winData.bnusNo);
+
+          savedComparison = {
+            compareRound,
+            wantedRound,
+            fallbackNote,
+            winDate: winData.drwNoDate,
+            winNumbers: winNums,
+            winBonus: winData.bnusNo,
+            matchedNumbers,
+            neighborHits,
+            bonusMatched,
+            winSum,
+            sumDiff: winSum - sum,
+            winOdd,
+            winEven: 6 - winOdd,
+            winLow,
+            winHigh: 6 - winLow,
+            result,
+          };
+        } else {
+          savedComparison = { compareRound, wantedRound, fallbackNote, unavailable: true };
+        }
+      }
+
       // 최근 30회 출현 빈도: 당첨번호 정밀분석은 현재 회차(baseRound)를 제외한 (baseRound - 30 ~ baseRound - 1) 구간만 집계
       const recent30Counts = {};
       nums.forEach((n) => (recent30Counts[n] = 0));
@@ -1429,13 +1548,16 @@ export default function App() {
       const zScores = calculateCycleZScores(nums, historyEndRound);
 
       // 15개 2수 조합 매핑
+      // [수정] 당첨번호 분석은 그 회차와 이후 회차를 빼고, 직전 회차까지의 기록으로만 궁합 랭킹 계산
+      const pairRankingMap =
+        sourceType === 'WINNING' ? buildPairsRankingMap(lottoCache, baseRound - 1) : globalPairsRankingMap;
       const internal15Pairs = [];
       for (let i = 0; i < nums.length; i++) {
         for (let j = i + 1; j < nums.length; j++) {
           const n1 = nums[i];
           const n2 = nums[j];
           const key = `${Math.min(n1, n2)}-${Math.max(n1, n2)}`;
-          const globalInfo = globalPairsRankingMap[key] || { rank: 990, count: 0, percentile: '100.0' };
+          const globalInfo = pairRankingMap[key] || { rank: 990, count: 0, percentile: '100.0' };
           internal15Pairs.push({
             n1,
             n2,
@@ -1508,6 +1630,7 @@ export default function App() {
         baseRound,
         historyEndRound,
         prevRoundComparison,
+        savedComparison,
         numbersCompareSlot1,
         numbersCompareSlot2,
         numbersCompareSlot3,
@@ -1555,6 +1678,7 @@ export default function App() {
         flat.push({
           id: item.id,
           date: item.date,
+          targetRound: item.targetRound,
           game: g,
           gIdx,
           gameLabel: label,
@@ -1596,6 +1720,7 @@ export default function App() {
                 newFlat.push({
                   id: item.id,
                   date: item.date,
+                  targetRound: item.targetRound,
                   game: g,
                   gIdx,
                   gameLabel: label,
@@ -1616,7 +1741,8 @@ export default function App() {
                 `저장일시: ${nextTarget.date} | 최신 제${latestRound}회 공식 기준 심층 분석`,
                 null,
                 'SAVED',
-                nextIdx
+                nextIdx,
+                nextTarget.targetRound
               );
               setAnalysisTargetData(result);
             }
@@ -1690,7 +1816,8 @@ export default function App() {
       `저장일시: ${target.date} | 최신 제${latestRound}회 공식 기준 심층 분석`,
       null,
       'SAVED',
-      targetIndex
+      targetIndex,
+      target.targetRound
     );
     setAnalysisTargetData(result);
   };
@@ -1760,7 +1887,7 @@ export default function App() {
       id: Date.now().toString(),
       date: `${dateStr} (수동)`,
       games: [manualSelectedNumbers],
-      targetRound: latestRound + 1, // [신규] 다음 추첨 회차용으로 저장
+      targetRound: getPurchaseRound(), // [수정] 토요일 판매 마감 이후면 다음 회차로 저장
     };
     try {
       const updated = [newEntry, ...savedSets];
@@ -2391,25 +2518,50 @@ export default function App() {
       let newGames = [];
       let title = '';
 
+      // [수정] 5게임이 서로 겹치지 않게 + 이번 구매 회차용으로 이미 저장한 조합과도 겹치지 않게
+      const purchaseRound = Math.max(latestRound + 1, calculateOnSaleRound());
+      const blockedKeys = new Set();
+      savedSets.forEach((item) => {
+        if (item.targetRound === purchaseRound) {
+          item.games.forEach((g) => blockedKeys.add([...g].sort((a, b) => a - b).join('-')));
+        }
+      });
+
       if (optionType === 'NORMAL') {
-        newGames = Array.from({ length: 5 }, () => generateBasicLottoSet(excludedNumbers, fixedNumbers));
+        newGames = makeUniqueGames(5, () => generateBasicLottoSet(excludedNumbers, fixedNumbers), blockedKeys);
         title = '🎲 기본 무작위 5세트 생성';
       } else if (optionType === 'OPT_STRICT') {
-        newGames = Array.from({ length: 5 }, () => generateStrictFilteredSet(excludedNumbers, fixedNumbers));
+        newGames = makeUniqueGames(5, () => generateStrictFilteredSet(excludedNumbers, fixedNumbers), blockedKeys);
         title = '📊 12대 정밀 필터링 5세트 생성';
       } else if (optionType === 'OPT_RECOMMENDED') {
-        newGames = Array.from({ length: 5 }, () => generateRecommendedSet(excludedNumbers, fixedNumbers, pastSets));
+        newGames = makeUniqueGames(
+          5,
+          () => generateRecommendedSet(excludedNumbers, fixedNumbers, pastSets),
+          blockedKeys
+        );
         title = '✅ 추천 필터 5세트 생성';
       } else if (optionType === 'OPT_WHEELING') {
         newGames = generateWheelingSystemSets(excludedNumbers, fixedNumbers);
         title = '🎯 10수 압축 휠링 5세트 생성';
       }
 
+      if (newGames.length === 0) {
+        Alert.alert('알림', '조건에 맞는 새 조합을 만들 수 없습니다. 제외수나 고정수를 줄여 주세요.');
+        return;
+      }
+
       setGames(newGames);
       setGenerationTitle(title);
       setIsGeneratedModalVisible(true);
+
+      if (newGames.length < 5 && optionType !== 'OPT_WHEELING') {
+        Alert.alert(
+          '알림',
+          `제외수·고정수 조건으로는 서로 다른 조합을 ${newGames.length}개만 만들 수 있었어요.\n같은 번호를 두 번 사지 않도록 ${newGames.length}게임만 보여드려요.`
+        );
+      }
     },
-    [excludedNumbers, fixedNumbers, generateStrictFilteredSet, generateWheelingSystemSets, pastSets]
+    [excludedNumbers, fixedNumbers, generateStrictFilteredSet, generateWheelingSystemSets, pastSets, latestRound, savedSets]
   );
 
   const handleGenerateOpposite = () => {
@@ -2438,7 +2590,8 @@ export default function App() {
       return;
     }
 
-    const newGames = Array.from({ length: 5 }, () => {
+    // [수정] 반대번호 5게임도 서로 겹치지 않게
+    const newGames = makeUniqueGames(5, () => {
       const selected = new Set(fixedForOpposite); // 고정수는 반대번호에도 포함
       const tempPool = [...oppositePool];
       while (selected.size < 6 && tempPool.length > 0) {
@@ -2461,14 +2614,31 @@ export default function App() {
     const dateStr = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(
       now.getDate()
     ).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    const newEntry = { id: Date.now().toString(), date: dateStr, games: games, targetRound: latestRound + 1 };
+    const purchaseRound = getPurchaseRound();
+
+    // [수정] 같은 회차용으로 이미 저장된 조합은 다시 저장하지 않음 (저장 버튼을 두 번 눌러도 중복 안 됨)
+    const alreadySaved = new Set();
+    savedSets.forEach((item) => {
+      if (item.targetRound === purchaseRound) {
+        item.games.forEach((g) => alreadySaved.add([...g].sort((a, b) => a - b).join('-')));
+      }
+    });
+    const gamesToSave = games.filter((g) => !alreadySaved.has([...g].sort((a, b) => a - b).join('-')));
+    if (gamesToSave.length === 0) {
+      Alert.alert('알림', `이 번호들은 이미 제 ${purchaseRound}회용으로 보관함에 저장되어 있습니다.`);
+      return;
+    }
+
+    const newEntry = { id: Date.now().toString(), date: dateStr, games: gamesToSave, targetRound: purchaseRound };
     try {
       const updated = [newEntry, ...savedSets];
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
       setSavedSets(updated);
       Alert.alert(
         '저장 완료',
-        `생성된 5세트 번호가 제 ${latestRound + 1}회용으로 저장되었습니다.\n(보관함에서 회차 표시를 누르면 바꿀 수 있어요)`
+        `생성된 ${gamesToSave.length}게임이 제 ${purchaseRound}회용으로 저장되었습니다.${
+          gamesToSave.length < games.length ? `\n(이미 저장된 ${games.length - gamesToSave.length}게임은 빼고 저장)` : ''
+        }\n(보관함에서 회차 표시를 누르면 바꿀 수 있어요)`
       );
     } catch (e) {
       Alert.alert('저장 실패', '번호를 저장하는 중 문제가 발생했습니다.');
@@ -2711,7 +2881,8 @@ export default function App() {
                                   `저장일시: ${item.date} | 최신 제${latestRound}회 공식 기준 심층 분석`,
                                   null,
                                   'SAVED',
-                                  foundIdx !== -1 ? foundIdx : 0
+                                  foundIdx !== -1 ? foundIdx : 0,
+                                  item.targetRound
                                 );
                                 setAnalysisTargetData(analysisResult);
                                 setIsAnalysisModalVisible(true);
@@ -2893,7 +3064,7 @@ export default function App() {
                   {activeGenOption === 'OPT_RECOMMENDED'
                     ? '무작위 + 인기 패턴만 회피 (당첨금 나눠 가질 위험↓)'
                     : activeGenOption === 'OPT_WHEELING'
-                    ? '10수 압축 휠링 커버링 (3~4등 보장 설계)'
+                    ? '10수 압축 조합 (당첨 보장은 없음)'
                     : activeGenOption === 'OPT_STRICT'
                     ? '12대 필터 + 끝수다양성 + 직전이웃수 + 인기패턴 회피'
                     : '제외수 반영 무작위 6개 추출'}
@@ -2968,7 +3139,7 @@ export default function App() {
                 activeOpacity={0.85}
               >
                 <Text style={styles.bottomOptionBtnTitle}>🎯 10수 휠링</Text>
-                <Text style={styles.bottomOptionBtnSub}>(압축 커버링 5게임)</Text>
+                <Text style={styles.bottomOptionBtnSub}>(10수 압축 5게임)</Text>
               </TouchableOpacity>
 
               <TouchableOpacity
@@ -4136,6 +4307,136 @@ export default function App() {
                   </View>
                 )}
 
+                {/* [신규 · 저장번호 전용] 구매 회차 당첨번호와 흐름 비교 카드 */}
+                {analysisTargetData.sourceType === 'SAVED' && analysisTargetData.savedComparison && (
+                  <View style={styles.prevRoundCompareCard}>
+                    <View style={styles.prevRoundCompareHeader}>
+                      <Text style={styles.prevRoundCompareTitle}>🎯 구매 회차 당첨번호와 흐름 비교</Text>
+                      {!analysisTargetData.savedComparison.unavailable && (
+                        <Text style={styles.prevRoundCompareSubDate}>
+                          내 번호 ➔ 제{analysisTargetData.savedComparison.compareRound}회 (
+                          {analysisTargetData.savedComparison.winDate}) · 결과:{' '}
+                          {analysisTargetData.savedComparison.result.rank}
+                        </Text>
+                      )}
+                      {analysisTargetData.savedComparison.fallbackNote && (
+                        <Text style={styles.savedCompareFallbackNote}>
+                          ⏳ {analysisTargetData.savedComparison.fallbackNote}
+                        </Text>
+                      )}
+                    </View>
+
+                    {analysisTargetData.savedComparison.unavailable ? (
+                      <Text style={styles.prevRoundEmptyNotice}>
+                        제{analysisTargetData.savedComparison.compareRound}회 당첨번호를 아직 불러오지 못했습니다.
+                      </Text>
+                    ) : (
+                      <>
+                        <View style={styles.prevRoundBallsBox}>
+                          <Text style={styles.prevRoundBallsLabel}>
+                            제{analysisTargetData.savedComparison.compareRound}회 당첨번호:
+                          </Text>
+                          <View style={styles.prevRoundBallsRow}>
+                            {analysisTargetData.savedComparison.winNumbers.map((wn) => {
+                              const isMatch = analysisTargetData.savedComparison.matchedNumbers.includes(wn);
+                              return (
+                                <View
+                                  key={`saved-win-b-${wn}`}
+                                  style={[
+                                    styles.prevMiniBall,
+                                    { backgroundColor: getBallColor(wn) },
+                                    isMatch && styles.prevCarryHighlight,
+                                  ]}
+                                >
+                                  <Text style={styles.prevMiniBallText}>{wn}</Text>
+                                </View>
+                              );
+                            })}
+                            {analysisTargetData.savedComparison.winBonus && (
+                              <>
+                                <Text style={styles.prevPlusText}>+</Text>
+                                <View
+                                  style={[
+                                    styles.prevMiniBall,
+                                    { backgroundColor: getBallColor(analysisTargetData.savedComparison.winBonus) },
+                                    analysisTargetData.savedComparison.bonusMatched && styles.prevCarryHighlight,
+                                  ]}
+                                >
+                                  <Text style={styles.prevMiniBallText}>
+                                    {analysisTargetData.savedComparison.winBonus}
+                                  </Text>
+                                </View>
+                              </>
+                            )}
+                          </View>
+                        </View>
+
+                        <View style={styles.prevCompareGrid}>
+                          <View style={styles.prevCompareItem}>
+                            <Text style={styles.prevCompareItemLabel}>일치 번호</Text>
+                            <Text style={[styles.prevCompareItemVal, { color: '#dc2626' }]}>
+                              {analysisTargetData.savedComparison.matchedNumbers.length > 0
+                                ? `${analysisTargetData.savedComparison.matchedNumbers.join(', ')} (${analysisTargetData.savedComparison.matchedNumbers.length}개)`
+                                : '없음 (0개)'}
+                            </Text>
+                            {analysisTargetData.savedComparison.bonusMatched && (
+                              <Text style={styles.prevBonusPromoTag}>
+                                ★ 보너스({analysisTargetData.savedComparison.winBonus}번) 일치
+                              </Text>
+                            )}
+                          </View>
+
+                          <View style={styles.prevCompareItem}>
+                            <Text style={styles.prevCompareItemLabel}>이웃수 (당첨번호 ±1)</Text>
+                            <Text style={[styles.prevCompareItemVal, { color: '#2563eb' }]}>
+                              {analysisTargetData.savedComparison.neighborHits.length > 0
+                                ? `${analysisTargetData.savedComparison.neighborHits.join(', ')} (${analysisTargetData.savedComparison.neighborHits.length}개)`
+                                : '없음 (0개)'}
+                            </Text>
+                          </View>
+
+                          <View style={styles.prevCompareItem}>
+                            <Text style={styles.prevCompareItemLabel}>번호 총합 비교</Text>
+                            <Text style={styles.prevCompareItemVal}>
+                              {analysisTargetData.sum} ➔ {analysisTargetData.savedComparison.winSum}{' '}
+                              <Text
+                                style={{
+                                  color:
+                                    analysisTargetData.savedComparison.sumDiff > 0
+                                      ? '#dc2626'
+                                      : analysisTargetData.savedComparison.sumDiff < 0
+                                      ? '#0284c7'
+                                      : '#475569',
+                                }}
+                              >
+                                ({analysisTargetData.savedComparison.sumDiff > 0
+                                  ? `+${analysisTargetData.savedComparison.sumDiff} ▲`
+                                  : analysisTargetData.savedComparison.sumDiff < 0
+                                  ? `${analysisTargetData.savedComparison.sumDiff} ▼`
+                                  : '같음'})
+                              </Text>
+                            </Text>
+                          </View>
+
+                          <View style={styles.prevCompareItem}>
+                            <Text style={styles.prevCompareItemLabel}>홀짝 / 고저 비교</Text>
+                            <Text style={styles.prevCompareItemVal}>
+                              홀짝 {analysisTargetData.oddCount}:{analysisTargetData.evenCount} ➔{' '}
+                              <Text style={{ color: '#059669' }}>
+                                {analysisTargetData.savedComparison.winOdd}:{analysisTargetData.savedComparison.winEven}
+                              </Text>
+                            </Text>
+                            <Text style={styles.prevCompareItemSub}>
+                              고저 {analysisTargetData.lowCount}:{analysisTargetData.highCount} ➔{' '}
+                              {analysisTargetData.savedComparison.winLow}:{analysisTargetData.savedComparison.winHigh}
+                            </Text>
+                          </View>
+                        </View>
+                      </>
+                    )}
+                  </View>
+                )}
+
                 {/* 2. 로또 용지 마킹 패턴표 */}
                 <View style={styles.analysisSectionCard}>
                   <View style={styles.slipCardHeader}>
@@ -4310,8 +4611,8 @@ export default function App() {
                       AC {calculateACValue(analysisTargetData.numbers)} (
                       {calculateACValue(analysisTargetData.numbers) >= 7 &&
                       calculateACValue(analysisTargetData.numbers) <= 10
-                        ? '황금 밸런스 유효 범위'
-                        : '규칙성 높음/배제 대상'}
+                        ? '흔한 범위'
+                        : '흔치 않은 형태 (당첨 가능성은 같음)'}
                       )
                     </Text>
                   </View>
@@ -4514,11 +4815,11 @@ export default function App() {
                   </View>
                   {analysisTargetData.numbers.map((n) => {
                     const zItem = analysisTargetData.zScores?.[n] || {
-                      mean: '7.5',
-                      stdDev: '3.0',
+                      mean: '-',
+                      stdDev: '-',
                       zVal: '0.00',
-                      status: '정상',
-                      color: '#059669',
+                      status: '기록 부족',
+                      color: '#64748b',
                     };
 
                     return (
@@ -4556,7 +4857,13 @@ export default function App() {
                   </View>
 
                   <Text style={styles.pairTableSubGuide}>
-                    * 조합 내 순위(1~15위)와 역대 전체 990개 2수 쌍 대비 출현 랭킹 비교
+                    * 조합 내 순위(1~15위)와 990개 2수 쌍 대비 출현 랭킹 비교 (
+                    {analysisTargetData.sourceType === 'WINNING'
+                      ? analysisTargetData.historyEndRound >= 1
+                        ? `제${analysisTargetData.sourceIndex}회 제외 · ~제${analysisTargetData.historyEndRound}회 기준`
+                        : '제1회 첫 추첨 · 이전 기록 없음'
+                      : `최신 제${latestRound}회까지 전체 기준`}
+                    )
                   </Text>
 
                   <ScrollView style={{ maxHeight: 250 }} showsVerticalScrollIndicator={true} nestedScrollEnabled={true}>
@@ -5305,6 +5612,12 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#d97706',
     marginTop: 2,
+  },
+  savedCompareFallbackNote: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#b45309',
+    marginTop: 3,
   },
   prevRoundEmptyNotice: {
     fontSize: 11,
